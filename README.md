@@ -26,7 +26,7 @@ All three images are real **Premiere Pro 2026 exports** of the same 600 fps test
 ## Install
 
 1. Close Premiere Pro, After Effects and Media Encoder.
-2. Download `FrameBlend-Setup-1.4.2.exe` from the [Releases](../../releases) page and run it. Windows may warn about an "unknown publisher": the installer isn't code-signed. Click *More info › Run anyway*.
+2. Download `FrameBlend-Setup-1.4.3.exe` from the [Releases](../../releases) page and run it. Windows may warn about an "unknown publisher": the installer isn't code-signed. Click *More info › Run anyway*.
 3. Start Premiere Pro or After Effects.
 
 Uninstall from *Settings › Apps › Installed apps › Frame Blend*.
@@ -39,7 +39,7 @@ Uninstall from *Settings › Apps › Installed apps › Frame Blend*.
 
 - Put a high frame rate clip on a sequence with a lower frame rate. Frame Blend is added **automatically**, with the clip's *Time Interpolation* set to *Frame Blending*.
 - **Turn it off for a clip:** right-click the clip › *Time Interpolation* › *Frame Sampling*. Choose *Frame Blending* to turn it back on. Works on many selected clips at once.
-- Speed changes (*Speed/Duration*), reverse and time remapping (speed ramps) are blended along the curve.
+- Speed changes (*Speed/Duration*), reverse and time remapping (speed ramps) are blended along the curve, including ramps whose curve you shaped in the speed graph.
 - You can also add it by hand: *Effects › Video Effects › Frame Blending › Frame Blend*.
 
 ### After Effects

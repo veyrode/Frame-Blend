@@ -51,11 +51,13 @@ constexpr int64_t kReverseGap = 256;     // a run starting at most this far belo
 // decode nothing before a render asks (no warm-up at the clip's in point: with
 // 32 recordings that alone filled 16 GB). They share one budget
 // (frame_memory_budget): a reader that goes over it takes memory back from
-// readers nothing has asked for in kReleaseIdleMs. A reader idle for
-// kCloseIdleMs also closes its decoder (about 65 MB with frame threads at
-// 720p) and reopens it on the next request.
+// readers nothing has asked for in kReleaseIdleMs. At most kMaxOpenDecoders
+// decoders stay open (about 65 MB each with frame threads at 720p): opening
+// one more closes the least recently used idle one, which reopens it, with a
+// seek, on its next request. (Closing every decoder idle for 3 s made playback
+// stall on start after a pause and at cuts, 1.4.2.)
 constexpr uint64_t kReleaseIdleMs = 1000;
-constexpr uint64_t kCloseIdleMs = 3000;
+constexpr size_t kMaxOpenDecoders = 4;
 
 std::atomic<int64_t> g_frame_bytes{0};
 
@@ -152,6 +154,7 @@ std::mutex g_registry_mutex;
 std::set<FfmpegReader*> g_registry;
 
 void take_back_memory(FfmpegReader* self);
+void limit_open_decoders(FfmpegReader* self);
 
 class FfmpegReader final : public Reader {
 public:
@@ -216,6 +219,48 @@ public:
         cv_.notify_all();
     }
 
+    // Whether this reader's decoder is open and may be closed (nothing asked
+    // or being read ahead); `last` orders the candidates, oldest first.
+    bool closable(uint64_t& last) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        last = last_activity_ms_;
+        return decoder_open_ && !close_decoder_ && requests_.empty() && !reading_ahead();
+    }
+
+    bool decoder_open() const { return decoder_open_; }
+
+    void close_decoder() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            close_decoder_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    // Decodes `count` frames from `index` before they are asked for: the
+    // clip that starts next on the timeline (see warm_upcoming_clips), so
+    // playback does not wait at the cut for a seek and the decoding from the
+    // keyframe before it. Left alone while a render uses the reader (another
+    // clip of the same file) or when those frames are cached or on their way.
+    void prefetch(int64_t index, int64_t count) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const uint64_t now = GetTickCount64();
+        if (index < 0 || failed_ || !requests_.empty() ||
+            (last_request_ms_ != 0 && now - last_request_ms_ < kReleaseIdleMs) || cache_.count(index) ||
+            (index >= latest_ && index <= target_ && next_ <= target_)) {
+            return;
+        }
+        last_activity_ms_ = now;
+        backward_ = false;
+        latest_ = index;
+        run_start_ = index;
+        run_end_ = index;
+        target_ = index + std::min(read_ahead_, count);
+        close_decoder_ = false;
+        ++prefetches_;
+        cv_.notify_all();
+    }
+
     std::shared_ptr<const Frame> get(int64_t index) override {
         std::unique_lock<std::mutex> lock(mutex_);
         if (index < 0 || (info_.frames > 0 && index >= info_.frames) || failed_) {
@@ -255,6 +300,7 @@ public:
                " held_mb=" + std::to_string(pool_->memory().bytes >> 20) +
                " all_readers_mb=" + std::to_string(g_frame_bytes >> 20) + "/" + std::to_string(frame_memory_budget() >> 20) +
                " releases=" + std::to_string(releases_) + " decoder_opens=" + std::to_string(decoder_opens_) +
+               " open=" + std::to_string(decoder_open_ ? 1 : 0) + " warmups=" + std::to_string(prefetches_) +
                (error_.empty() ? "" : " error=" + error_);
     }
 
@@ -281,15 +327,11 @@ private:
                     if (stop_ || !pending().empty() || reading_ahead()) {
                         break;
                     }
-                    if (codec_ && (close_decoder_ || GetTickCount64() - last_activity_ms_ >= kCloseIdleMs)) {
+                    if (codec_ && close_decoder_) {
                         close = true;
                         break;
                     }
-                    if (codec_) {
-                        cv_.wait_for(lock, std::chrono::milliseconds(500));
-                    } else {
-                        cv_.wait(lock);
-                    }
+                    cv_.wait(lock);
                 }
                 if (stop_) {
                     break;
@@ -473,11 +515,14 @@ private:
             return false;
         }
         ++decoder_opens_;
+        decoder_open_ = true;
+        limit_open_decoders(this);
         return true;
     }
 
     void close_codec() {
         avcodec_free_context(&codec_);
+        decoder_open_ = false;
         draining_ = false;
         std::lock_guard<std::mutex> lock(mutex_);
         need_seek_ = true;  // the demuxer is wherever the old decoder left it
@@ -782,6 +827,8 @@ private:
     uint64_t last_activity_ms_ = 0;  // ... of the last get()
     uint64_t releases_ = 0;
     std::atomic<uint64_t> decoder_opens_{0};
+    std::atomic<bool> decoder_open_{false};
+    uint64_t prefetches_ = 0;
 };
 
 // Over the budget: releases the idle readers holding memory, the one asked
@@ -813,6 +860,28 @@ void take_back_memory(FfmpegReader* self) {
         }
         victim->release();
         released.insert(victim);
+    }
+}
+
+// A decoder was opened: closes the least recently used idle ones beyond
+// kMaxOpenDecoders (see kReleaseIdleMs).
+void limit_open_decoders(FfmpegReader* self) {
+    std::lock_guard<std::mutex> registry(g_registry_mutex);
+    size_t open = 1;  // self (not registered yet while its file opens)
+    std::vector<std::pair<uint64_t, FfmpegReader*>> closable;
+    for (FfmpegReader* reader : g_registry) {
+        if (reader == self || !reader->decoder_open()) {
+            continue;
+        }
+        ++open;
+        uint64_t last = 0;
+        if (reader->closable(last)) {
+            closable.emplace_back(last, reader);
+        }
+    }
+    std::sort(closable.begin(), closable.end());
+    for (size_t k = 0; k < closable.size() && open > kMaxOpenDecoders; ++k, --open) {
+        closable[k].second->close_decoder();
     }
 }
 

@@ -99,6 +99,11 @@ public:
     // Null beyond the file's end or after a decoding error.
     virtual std::shared_ptr<const Frame> get(int64_t index) = 0;
 
+    // Decodes up to `count` frames from `index` before they are asked for
+    // (the start of the clip that plays next); ignored while the reader is in
+    // use.
+    virtual void prefetch(int64_t index, int64_t count) = 0;
+
     // Decoder statistics for the temporary logs.
     virtual std::string stats() const = 0;
 };

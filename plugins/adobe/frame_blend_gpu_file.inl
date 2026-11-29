@@ -97,10 +97,46 @@ double remap_slope(const std::vector<RemapKey>& keys, size_t i) {
     return (keys[i + 1].position - keys[i].position) / (keys[i + 1].time - keys[i].time);
 }
 
+// Share of a ramp's media advance done at fraction s of its time, for a ramp
+// whose handle was dragged: Premiere draws it in the speed graph as an S curve
+// from speed v0 to v1, a cubic Bezier in (time, speed) with flat handles a and
+// b of the ramp's length. Its media advance is then (v0 + v1) / 2 times the
+// ramp's length, as in Premiere's saved keyframes (all 12 ramps of a 2025
+// project, to 1e-6). The curve's time is monotonic for a, b in [0, 1].
+double bezier_ramp_share(double s, double a, double b, double v0, double v1) {
+    auto x = [&](double u) { const double w = 1 - u; return 3 * w * w * u * a + 3 * w * u * u * (1 - b) + u * u * u; };
+    auto dx = [&](double u) { const double w = 1 - u; return 3 * w * w * a + 6 * w * u * (1 - a - b) + 3 * u * u * b; };
+    auto y = [&](double u) { const double w = 1 - u; return v0 * (w * w * w + 3 * w * w * u) + v1 * (3 * w * u * u + u * u * u); };
+    // Media advanced up to curve parameter u: the integral of speed over time,
+    // y(u) x'(u) (degree 5), exact with 3-point Gauss-Legendre.
+    auto advance = [&](double u) {
+        static const double nodes[3] = {-0.7745966692414834, 0.0, 0.7745966692414834};
+        static const double weights[3] = {5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0};
+        double sum = 0.0;
+        for (int k = 0; k < 3; ++k) {
+            const double w = 0.5 * u * (nodes[k] + 1.0);
+            sum += weights[k] * y(w) * dx(w);
+        }
+        return 0.5 * u * sum;
+    };
+    const double total = advance(1.0);
+    if (!(std::fabs(total) > 1e-12)) {
+        return s;
+    }
+    double lo = 0.0, hi = 1.0;
+    for (int k = 0; k < 60; ++k) {
+        const double mid = 0.5 * (lo + hi);
+        (x(mid) < s ? lo : hi) = mid;
+    }
+    return advance(0.5 * (lo + hi)) / total;
+}
+
 // Media position at clip time t (seconds). Constant speed between keyframes;
-// a ramp (type 7 to type 8) blends the speeds of its neighbouring segments
-// with a cubic Hermite curve, which for Premiere's default linear speed change
-// is exactly its quadratic. Outside the keyframes the end speeds continue.
+// a ramp (type 7 to type 8) goes from the speed of the segment before it to
+// the speed of the one after it: linearly for Premiere's default ramp (a
+// cubic Hermite, exactly its quadratic; host test 2026-10-05), as an S curve
+// once its handle was dragged (bezier_ramp_share). Outside the keyframes the
+// end speeds continue.
 double remap_position(const std::vector<RemapKey>& keys, double t) {
     const size_t n = keys.size();
     if (t <= keys.front().time) {
@@ -120,6 +156,11 @@ double remap_position(const std::vector<RemapKey>& keys, double t) {
     if (a.type == kRemapRampStart && b.type == kRemapRampEnd) {
         const double v0 = i > 0 ? remap_slope(keys, i - 1) : remap_slope(keys, i);
         const double v1 = i + 2 < n ? remap_slope(keys, i + 1) : remap_slope(keys, i);
+        if (a.influence_in > 0.0 || a.influence_out > 0.0) {
+            const double out = std::clamp(a.influence_out / 100.0, 0.0, 1.0);
+            const double in = std::clamp(a.influence_in / 100.0, 0.0, 1.0);
+            return a.position + (b.position - a.position) * bezier_ramp_share(s, out, in, v0, v1);
+        }
         const double s2 = s * s, s3 = s2 * s;
         return (2 * s3 - 3 * s2 + 1) * a.position + (s3 - 2 * s2 + s) * span * v0 + (-2 * s3 + 3 * s2) * b.position +
                (s3 - s2) * span * v1;
@@ -127,12 +168,10 @@ double remap_position(const std::vector<RemapKey>& keys, double t) {
     return a.position + (b.position - a.position) * s;
 }
 
-// Clip time whose media position is closest to `position`, searched over the
-// keyframes' range (1 ms steps, then refined). Used once per instance to find
-// how the curve's clip time relates to the sequence (e.g. a trimmed head).
-double remap_time_of(const std::vector<RemapKey>& keys, double position, double around) {
-    const double first = keys.front().time - 1.0;
-    const double last = keys.back().time + 1.0;
+// Clip time whose media position is closest to `position`, searched from
+// `first` to `last` (1 ms steps, then refined); ties go to the time nearest
+// `around`.
+double remap_time_of(const std::vector<RemapKey>& keys, double position, double around, double first, double last) {
     double best = around, best_error = std::fabs(remap_position(keys, around) - position);
     for (double t = first; t <= last; t += 0.001) {
         const double error = std::fabs(remap_position(keys, t) - position);
@@ -177,8 +216,16 @@ bool constant_speed_window(const Instance& inst, const PrGPUFilterRenderParams* 
 // Time remapping: the output frame spans one sequence frame of clip time; the
 // curve maps that span to the media it covers, which is the blend window. On
 // a constant stretch this is the constant-speed window; through a ramp it
-// widens or narrows smoothly. The curve is checked against the position
-// Premiere hands this render; false when they disagree.
+// widens or narrows smoothly.
+//
+// The frame is always centred on the position Premiere hands the render; the
+// curve only gives the window's width. Its clip time is found again on every
+// render, near the previous one, as the time whose curve position is
+// Premiere's: a single offset found on the first render went wrong for good
+// when that render fell inside a ramp the curve did not match exactly, and
+// every later frame then passed Premiere's frame through unblended (2025
+// project with dragged ramp handles, 2026-11-29). A remaining disagreement is
+// logged, not passed through.
 bool remap_window(Instance& inst, const PrGPUFilterRenderParams* params, FbRational fps, Window& w,
                   std::string& error) {
     const double ticks = static_cast<double>(kTicksPerSecond);
@@ -188,16 +235,44 @@ bool remap_window(Instance& inst, const PrGPUFilterRenderParams* params, FbRatio
     const double media_fps = inst.stream_ticks_per_frame > 0 ? ticks / static_cast<double>(inst.stream_ticks_per_frame)
                                                              : fb::to_double(fps);
     const double tolerance = 0.25 / media_fps;  // a quarter of a recorded frame
-    if (!inst.remap_offset_known) {
-        inst.remap_offset = remap_time_of(inst.remap, premiere, sequence) - sequence;
-        inst.remap_offset_known = true;
+    double offset = 0.0;
+    bool known = false;
+    {
+        std::lock_guard<std::mutex> lock(inst.remap_mutex);
+        offset = inst.remap_offset;
+        known = inst.remap_offset_known;
     }
-    const double t = sequence + inst.remap_offset;
-    const double position = remap_position(inst.remap, t);
-    if (!std::isfinite(position) || std::fabs(position - premiere) > tolerance) {
-        error = "time remapping curve gives " + std::to_string(position) + " s where Premiere shows " +
-                std::to_string(premiere) + " s";
+    const std::vector<RemapKey>& keys = inst.remap;
+    double t = sequence + offset;
+    if (known) {
+        t = remap_time_of(keys, premiere, t, t - 0.5, t + 0.5);
+    }
+    // Searching the whole curve takes tens of milliseconds: only when the
+    // render is not near the previous one (first render, a jump).
+    if (!known || std::fabs(remap_position(keys, t) - premiere) > 8.0 / media_fps) {
+        const double global = remap_time_of(keys, premiere, sequence + offset, keys.front().time - 1.0, keys.back().time + 1.0);
+        if (!known || std::fabs(remap_position(keys, global) - premiere) < std::fabs(remap_position(keys, t) - premiere)) {
+            t = global;
+        }
+    }
+    const double position = remap_position(keys, t);
+    if (!std::isfinite(position)) {
+        error = "time remapping curve has no position at " + std::to_string(t) + " s";
         return false;
+    }
+    bool log_mismatch = false;
+    {
+        std::lock_guard<std::mutex> lock(inst.remap_mutex);
+        inst.remap_offset = t - sequence;
+        inst.remap_offset_known = true;
+        if (std::fabs(position - premiere) > tolerance) {
+            log_mismatch = inst.remap_mismatches++ < 20;
+        }
+    }
+    if (log_mismatch) {
+        fb::debug::line("GPU_REMAP mismatch clip_t=%.6f curve=%.6f premiere=%.6f off_by=%.2f frames; blending around "
+                        "Premiere's position",
+                        t, position, premiere, (position - premiere) * media_fps);
     }
     const double half = 0.5 * static_cast<double>(params->inRenderTicksPerFrame) / ticks;
     const double a = remap_position(inst.remap, t - half);

@@ -40,6 +40,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -51,6 +52,13 @@ constexpr int64_t kTicksPerSecond = 254016000000LL;
 // MediaNode::StreamTimeInterpolationType values: 0 Frame Sampling, 1 Frame
 // Blending, 2 Optical Flow (set through QE and read back, 2026-10-06).
 constexpr int kInterpolationFrameBlending = 1;
+// The clips starting within kWarmAhead of the frame being rendered have their
+// readers decode kWarmFrames from their first frame, so playback does not stall
+// at the cut (a reader seeks and decodes from the keyframe before it, up to a
+// second at 960 fps). A reversed clip starts kWarmFrames below its end.
+constexpr PrTime kWarmAhead = 3 * 254016000000LL;
+constexpr int64_t kWarmFrames = 240;
+constexpr size_t kWarmClips = 2;
 // Video segment suite versions tried, newest first. Version 7 added
 // AcquireOperatorOwnerNodeID; with an older suite (Premiere before 2023 may
 // only have one) the clip owning the effect is found by walking the timeline's
@@ -66,10 +74,17 @@ constexpr int32_t kVideoSegmentSuiteVersions[] = {kPrSDKVideoSegmentSuiteVersion
 // keyframe of type 7 to the following one of type 8, where it changes
 // gradually (a ramp); other keyframes have type 6 (read from Premiere 2023 and
 // the project file it saves, 2026-10-05).
+//
+// A ramp start keyframe's 5th and 7th fields hold the ramp's curvature once
+// its handle in the speed graph is dragged ("...,7,0,70.5,0.0001,70.5,0":
+// 28.5 to 83.5 in a 2025 project, both fields always equal); 0 for Premiere's
+// default ramp, whose speed changes linearly.
 struct RemapKey {
     double time = 0.0;      // clip time, seconds
     double position = 0.0;  // media time, seconds
     int type = 0;
+    double influence_in = 0.0;   // 5th field, percent
+    double influence_out = 0.0;  // 7th field, percent
 };
 constexpr int kRemapRampStart = 7;
 constexpr int kRemapRampEnd = 8;
@@ -103,6 +118,15 @@ bool parse_time_remapping(const std::string& value, std::vector<RemapKey>& keys)
             return false;
         }
         key.type = static_cast<int>(std::strtol(end + 1, &end, 10));
+        // Remaining fields (4th onwards), read as numbers when present.
+        std::vector<double> rest;
+        while (*end == ',') {
+            rest.push_back(std::strtod(end + 1, &end));
+        }
+        if (rest.size() >= 4) {
+            key.influence_in = rest[1];
+            key.influence_out = rest[3];
+        }
         key.time = static_cast<double>(ticks) / static_cast<double>(kTicksPerSecond);
         if (!keys.empty() && key.time <= keys.back().time) {
             return false;
@@ -134,12 +158,15 @@ struct Instance {
     bool backwards = false;             // Reverse Speed
     std::vector<RemapKey> remap;        // time remapping curve (empty: constant speed)
     PrTime track_item_start = 0;        // the clip's start in the sequence
-    double remap_offset = 0.0;          // clip time - (sequence time - start), found on the first render
+    std::mutex remap_mutex;             // renders run in parallel
+    double remap_offset = 0.0;          // clip time - (sequence time - start), from the latest render
     bool remap_offset_known = false;
+    int remap_mismatches = 0;           // renders whose curve position disagreed with Premiere's (logged)
     bool retimed = false;               // unreadable retiming (frame hold, unknown curve): Premiere's frames
     int interpolation = -1;             // the clip's Time Interpolation (MediaNode::StreamTimeInterpolationType), -1 unknown
     std::shared_ptr<fb::media::Reader> reader;
     std::string file_status = "not tried";
+    int64_t warm_index = -1;            // the reader's first frame for this clip (see kWarmAhead)
 
     // Decoded frames uploaded to the device (NV12), reused across renders.
     struct Slot {
@@ -422,11 +449,43 @@ void open_file(Instance& inst) {
         return;
     }
     const fb::media::Info& info = inst.reader->info();
+    // The file frame the clip starts on. A reversed clip starts at the end of
+    // its range, and Premiere gives its in point from the file's end.
+    FbRational in_frames{};
+    if (fb_center_for_output_frame(info.fps, fb::rational(kTicksPerSecond, 1), fb::rational(0, 1),
+                                   fb::rational(inst.in_point, kTicksPerSecond), &in_frames) == FB_OK) {
+        const int64_t in_index = in_frames.num / in_frames.den;
+        inst.warm_index = inst.backwards ? std::max<int64_t>(0, info.frames - in_index - kWarmFrames) : in_index;
+    }
     inst.file_status = "decoding " + std::to_string(info.width) + "x" + std::to_string(info.height) + " fps=" +
                        fb::text(info.fps) + " frames=" + std::to_string(info.frames) +
                        " speed=" + std::to_string(inst.speed) + (inst.backwards ? " reversed" : "") +
                        (info.full_range ? " full" : " limited") + (info.bt601 ? " bt601" : " bt709") + " " +
                        info.codec + (info.nvdec ? " nvdec" : " software");
+}
+
+// Instances that read their clip's file, for warming the clips about to play.
+std::mutex g_instances_mutex;
+std::set<Instance*> g_instances;
+
+// The clips starting within kWarmAhead after `sequence_time` (the nearest
+// kWarmClips) start decoding their first frames (see kWarmAhead).
+void warm_upcoming_clips(const Instance& inst, PrTime sequence_time) {
+    std::vector<std::pair<PrTime, std::pair<std::shared_ptr<fb::media::Reader>, int64_t>>> upcoming;
+    {
+        std::lock_guard<std::mutex> lock(g_instances_mutex);
+        for (const Instance* other : g_instances) {
+            if (other != &inst && other->timeline == inst.timeline && other->track_item_start > sequence_time &&
+                other->track_item_start <= sequence_time + kWarmAhead) {
+                upcoming.push_back({other->track_item_start, {other->reader, other->warm_index}});
+            }
+        }
+    }
+    std::sort(upcoming.begin(), upcoming.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (size_t k = 0; k < upcoming.size() && k < kWarmClips; ++k) {
+        upcoming[k].second.first->prefetch(upcoming[k].second.second, kWarmFrames);
+    }
 }
 
 prSuiteError create_instance(PrGPUFilterInstance* data) {
@@ -470,11 +529,19 @@ prSuiteError create_instance(PrGPUFilterInstance* data) {
     }
     data->ioPrivatePluginData = inst;
     data->outIsRealtime = kPrTrue;
+    if (inst->reader && inst->warm_index >= 0) {
+        std::lock_guard<std::mutex> lock(g_instances_mutex);
+        g_instances.insert(inst);
+    }
     return suiteError_NoError;
 }
 
 prSuiteError dispose_instance(PrGPUFilterInstance* data) {
     fb::debug::line("GPU_DISPOSE inst=%p t_ms=%.3f", data->ioPrivatePluginData, fb::debug::now_ms());
+    {
+        std::lock_guard<std::mutex> lock(g_instances_mutex);
+        g_instances.erase(static_cast<Instance*>(data->ioPrivatePluginData));
+    }
     delete static_cast<Instance*>(data->ioPrivatePluginData);
     data->ioPrivatePluginData = nullptr;
     return suiteError_NoError;
@@ -604,6 +671,7 @@ prSuiteError render(PrGPUFilterInstance* data, const PrGPUFilterRenderParams* pa
         return render_passthrough(*inst, frames, out_frame);
     }
     if (inst->reader) {
+        warm_upcoming_clips(*inst, params->inSequenceTime);
         return render_file(*inst, params, frames, frame_count, out_frame, render_id, t_start);
     }
     Plan p;

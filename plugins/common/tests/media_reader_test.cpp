@@ -157,6 +157,18 @@ int budget_test(const std::vector<std::wstring>& paths) {
     if (readers.size() > 1) {
         wrong += play(*readers[0], numbered[0], 100, 300, "back to clip 1");
     }
+    // A cut: the next clip's first frames, cold, then warmed up beforehand as
+    // the filter does for the clips about to play.
+    if (readers.size() > 8) {
+        double t = now_ms();
+        wrong += play(*readers[7], numbered[7], 1000, 64, "cut to a cold clip");
+        std::printf("    first 64 frames of the cold clip after %.0f ms\n", now_ms() - t);
+        readers[8]->prefetch(1000, 240);
+        Sleep(1500);
+        t = now_ms();
+        wrong += play(*readers[8], numbered[8], 1000, 64, "cut to a warmed clip");
+        std::printf("    first 64 frames of the warmed clip after %.0f ms\n", now_ms() - t);
+    }
     memory_line("end", t0);
     readers.clear();
     memory_line("readers closed", t0);
